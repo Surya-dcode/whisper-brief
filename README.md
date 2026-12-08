@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/Surya-dcode/whisper-brief/actions/workflows/ci.yml/badge.svg)](https://github.com/Surya-dcode/whisper-brief/actions/workflows/ci.yml)
 
-whisper-brief turns an audio recording into a timestamped transcript and a structured brief: a title, a summary, key points, decisions, action items with owners, and open questions. It prepares the audio with ffmpeg, transcribes it with any OpenAI-compatible Whisper endpoint (Groq by default, or a local faster-whisper model), and asks a chat model for a brief that is checked against a schema before it is written to disk.
+whisper-brief turns an audio recording, such as a meeting, into a timestamped transcript and a structured brief, so you can read what was decided and who owns what instead of replaying the audio. The brief has a title, a summary, key points, decisions, action items with owners, and open questions.
+
+Under the hood, ffmpeg prepares the audio, any OpenAI-compatible Whisper endpoint transcribes it (Groq by default, or a local faster-whisper model), and a chat model writes the brief. The brief is checked against a schema before it is written to disk, so code that reads it can trust its shape.
 
 ## Pipeline
 
@@ -95,7 +97,7 @@ whisper-brief serve --port 8000
 curl -F "file=@meeting.m4a" http://127.0.0.1:8000/briefs
 ```
 
-`POST /briefs` takes a multipart upload in the `file` field and returns the brief JSON. `GET /health` returns `{"status": "ok"}`. Each request is handled synchronously and there is no authentication, so put it behind your own auth before exposing it.
+`POST /briefs` takes a multipart upload in the `file` field and returns the brief JSON. `GET /health` returns `{"status": "ok"}`. Requests are handled synchronously and there is no authentication, so put the service behind your own auth before exposing it.
 
 ## Example output
 
@@ -145,13 +147,13 @@ This is a made-up example to show the shape of `brief.json`. It is not output fr
 
 ## Design notes
 
-**Why 16 kHz mono.** Whisper models work on 16 kHz mono audio, so the server would resample anyway. Doing it locally first means every provider gets the same input, uploads are smaller than a stereo 44.1 kHz or 48 kHz original, and any container ffmpeg can read (m4a, mp3, webm, even a video file) becomes one known format. Uncompressed PCM also lets the chunking step cut the file without re-encoding.
+**Why 16 kHz mono.** Whisper models work on 16 kHz mono audio, so the server would resample anyway. Converting locally first means every provider gets the same input, uploads are smaller than a stereo 44.1 kHz or 48 kHz original, and any container ffmpeg can read (m4a, mp3, webm, even a video file) becomes one known format. Uncompressed PCM also lets the chunking step cut the file without re-encoding.
 
-**Why chunking.** Hosted transcription endpoints limit upload size (OpenAI documents 25 MB per file). Ten minutes of 16 kHz mono 16-bit PCM is about 19 MB, which fits under that limit. Chunks also let several requests run at once. Offsets come from the measured length of each chunk rather than `index * chunk_length`, so small differences at the cut points do not add up over a long recording.
+**Why chunking.** Hosted transcription endpoints limit upload size (OpenAI documents 25 MB per file). Ten minutes of 16 kHz mono 16-bit PCM is about 19 MB, which fits under that limit. Chunking also lets several requests run at once. Offsets come from the measured length of each chunk rather than `index * chunk_length`, so small differences at the cut points do not add up over a long recording.
 
-**Why retries and limited concurrency.** Transcription APIs rate-limit by requests and by audio length, and they return 429 or 5xx when busy. Each request retries on 408, 429, 500, 502, 503 and 504 responses, timeouts and connection errors, waiting longer each time (exponential backoff with jitter) and honoring a `Retry-After` header when the server sends one. Other 4xx errors, such as a bad key, fail straight away because sending the same request again will not help. Concurrency is capped (3 by default) so a long recording does not open dozens of requests at once and hit the rate limit it is trying to avoid. Results are put back in chunk order no matter which request finishes first.
+**Why retries and limited concurrency.** Transcription APIs rate-limit by requests and by audio length, and they return 429 or 5xx when busy. Each request retries on 408, 429, 500, 502, 503 and 504 responses, timeouts and connection errors, waiting longer each time (exponential backoff with jitter) and honoring a `Retry-After` header when the server sends one. Other 4xx errors, such as a bad key, fail straight away because sending the same request again will not help. Concurrency is capped (3 by default) so a long recording does not open dozens of requests at once and run straight into the rate limit. Results are put back in chunk order no matter which request finishes first.
 
-**Why validate the LLM output.** A chat model can return invalid JSON, wrap it in a code fence, leave out a field or use the wrong type. The reply is parsed into a pydantic model, so code that reads `brief.json` can rely on its shape. When a reply fails, the exact error (for example `summary: Field required`) goes back to the model once and it gets a second try. If that also fails, the run stops with an error that names the problem fields instead of writing a broken file. The transcript is written before the brief step, so it is kept even when the brief fails.
+**Why validate the LLM output.** A chat model can return invalid JSON, wrap it in a code fence, leave out a field or use the wrong type. The reply is parsed into a pydantic model, so code that reads `brief.json` can rely on its shape. When a reply fails, the exact error (for example `summary: Field required`) is sent back to the model for one more attempt. If that also fails, the run stops with an error that names the problem fields instead of writing a broken file. The transcript is written before the brief step, so it is kept even when the brief fails.
 
 ## Configuration
 
